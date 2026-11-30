@@ -1,6 +1,6 @@
 import pytest
 
-from app.session import KotakSession, SessionError, SessionExpired, assert_neo_environment, check_token_and_client_id, totp_code
+from app.session import KotakSession, SessionError, assert_neo_environment, check_token_and_client_id, totp_code
 
 
 @pytest.fixture(autouse=True)
@@ -30,59 +30,75 @@ def test_refuses_uat():
         assert_neo_environment("uat")
 
 
-def test_login_calls_totp_then_validate(monkeypatch):
+def test_login_without_session_does_not_call_neo(monkeypatch):
     monkeypatch.setattr("app.session.settings.NEO_ENVIRONMENT", "prod")
     monkeypatch.setattr("app.session.settings.NEO_CONSUMER_KEY", _TOKEN)
-    monkeypatch.setattr("app.session.settings.NEO_MOBILE_NUMBER", "9999999999")
     monkeypatch.setattr("app.session.settings.NEO_UCC", _CLIENT)
-    monkeypatch.setattr("app.session.settings.NEO_MPIN", "1234")
-    monkeypatch.setattr("app.session.settings.NEO_TOTP", "111111")
-    monkeypatch.setattr("app.session.settings.NEO_TOTP_SECRET", "")
     calls = []
 
     class Client:
         def totp_login(self, **kwargs):
-            calls.append(("login", kwargs["totp"], kwargs["mobile_number"]))
-            return {"stat": "Ok"}
-
-        def totp_validate(self, **kwargs):
-            calls.append(("validate", kwargs["mpin"]))
-            return {"data": {"status": "success", "token": "trade", "sid": "sid1"}}
+            calls.append("login")
 
     session = KotakSession(client_factory=lambda environment: Client())
+    with pytest.raises(SessionError, match="not generated"):
+        session.login()
+    assert calls == []
+
+
+def test_login_restores_saved_session(monkeypatch):
+    monkeypatch.setattr("app.session.settings.NEO_ENVIRONMENT", "prod")
+    monkeypatch.setattr(
+        "app.session._load_kotak_redis",
+        lambda: {
+            "access_token": _TOKEN,
+            "client_id": _CLIENT,
+            "trade_token": "trade-token",
+            "trade_sid": "sid1",
+            "trade_base_url": "https://neo.example",
+        },
+    )
+
+    class Config:
+        edit_token = ""
+        edit_sid = ""
+        base_url = ""
+
+    class Client:
+        def __init__(self):
+            self.configuration = Config()
+
+        def totp_login(self, **kwargs):
+            raise AssertionError("totp_login should not run")
+
+    built = Client()
+    session = KotakSession(client_factory=lambda environment: built)
     session.login()
-    assert calls == [("login", "111111", "+919999999999"), ("validate", "1234")]
-    assert session.authenticated
+    assert session.authenticated is True
+    assert built.configuration.edit_token == "trade-token"
+    assert built.configuration.edit_sid == "sid1"
+    assert built.configuration.base_url == "https://neo.example"
 
 
 @pytest.mark.parametrize(
     ("blank", "label"),
     [("NEO_CONSUMER_KEY", "NEO_ACCESS_TOKEN"), ("NEO_UCC", "NEO_CLIENT_ID")],
 )
-def test_missing_token_or_client_id_skips_totp(monkeypatch, blank, label):
+def test_missing_token_or_client_id_skips_neo(monkeypatch, blank, label):
     monkeypatch.setattr("app.session.settings.NEO_ENVIRONMENT", "prod")
     monkeypatch.setattr("app.session.settings.NEO_CONSUMER_KEY", _TOKEN)
-    monkeypatch.setattr("app.session.settings.NEO_MOBILE_NUMBER", "9999999999")
     monkeypatch.setattr("app.session.settings.NEO_UCC", _CLIENT)
-    monkeypatch.setattr("app.session.settings.NEO_MPIN", "1234")
-    monkeypatch.setattr("app.session.settings.NEO_TOTP", "111111")
     monkeypatch.setattr(f"app.session.settings.{blank}", "")
+    monkeypatch.setattr(
+        "app.session._load_kotak_redis",
+        lambda: {"trade_token": "trade", "trade_sid": "sid1"},
+    )
     calls = []
 
-    def totp_must_not_run():
-        calls.append("totp")
-        raise AssertionError("current_totp should not run")
-
-    monkeypatch.setattr("app.session.current_totp", totp_must_not_run)
-
     class Client:
-        def totp_login(self, **kwargs):
-            calls.append("login")
-            return {"stat": "Ok"}
-
-        def totp_validate(self, **kwargs):
-            calls.append("validate")
-            return {"stat": "Ok"}
+        def __init__(self):
+            calls.append("built")
+            self.configuration = type("Cfg", (), {})()
 
     session = KotakSession(client_factory=lambda environment: Client())
     with pytest.raises(SessionError, match=label):
@@ -90,13 +106,8 @@ def test_missing_token_or_client_id_skips_totp(monkeypatch, blank, label):
     assert calls == []
 
 
-def test_login_prefers_redis_secret_over_env_totp(monkeypatch):
+def test_login_without_redis_session_skips_secret(monkeypatch):
     monkeypatch.setattr("app.session.settings.NEO_ENVIRONMENT", "prod")
-    monkeypatch.setattr("app.session.settings.NEO_CONSUMER_KEY", "env-token")
-    monkeypatch.setattr("app.session.settings.NEO_MOBILE_NUMBER", "000")
-    monkeypatch.setattr("app.session.settings.NEO_UCC", "ZZZZZ")
-    monkeypatch.setattr("app.session.settings.NEO_MPIN", "0000")
-    monkeypatch.setattr("app.session.settings.NEO_TOTP", "999999")
     monkeypatch.setattr(
         "app.session._load_kotak_redis",
         lambda: {
@@ -111,57 +122,128 @@ def test_login_prefers_redis_secret_over_env_totp(monkeypatch):
 
     class Client:
         def totp_login(self, **kwargs):
-            calls.append(kwargs)
-            return {"stat": "Ok"}
-
-        def totp_validate(self, **kwargs):
-            calls.append(kwargs["mpin"])
-            return {"data": {"status": "success", "token": "trade", "sid": "sid1"}}
+            calls.append("login")
 
     session = KotakSession(client_factory=lambda environment: Client())
-    session.login()
-    assert calls[0]["totp"] != "999999"
-    assert calls[0]["totp"] == totp_code("JBSWY3DPEHPK3PXP")
-    assert calls[0]["mobile_number"] == "+919999999999"
-    assert calls[1] == "1234"
+    with pytest.raises(SessionError, match="not generated"):
+        session.login()
+    assert calls == []
 
 
-def test_empty_validate_is_rejected(monkeypatch):
+def test_empty_validate_is_not_used(monkeypatch):
     monkeypatch.setattr("app.session.settings.NEO_ENVIRONMENT", "prod")
     monkeypatch.setattr("app.session.settings.NEO_CONSUMER_KEY", _TOKEN)
-    monkeypatch.setattr("app.session.settings.NEO_MOBILE_NUMBER", "+919999999999")
     monkeypatch.setattr("app.session.settings.NEO_UCC", _CLIENT)
-    monkeypatch.setattr("app.session.settings.NEO_MPIN", "1234")
-    monkeypatch.setattr("app.session.settings.NEO_TOTP", "111111")
 
     class Client:
         def totp_login(self, **kwargs):
-            return {"stat": "Ok"}
-
-        def totp_validate(self, **kwargs):
-            return {}
+            raise AssertionError("totp_login should not run")
 
     session = KotakSession(client_factory=lambda environment: Client())
-    with pytest.raises(SessionError, match="session"):
+    with pytest.raises(SessionError, match="not generated"):
         session.login()
     assert session.authenticated is False
 
 
-def test_validate_403_is_session_expired(monkeypatch):
+def _redis_session(trade_token: str, session_at: str, trade_sid: str = "sid1") -> dict:
+    return {
+        "access_token": _TOKEN,
+        "client_id": _CLIENT,
+        "trade_token": trade_token,
+        "trade_sid": trade_sid,
+        "session_at": session_at,
+    }
+
+
+class _Config:
+    def __init__(self):
+        self.edit_token = ""
+        self.edit_sid = ""
+        self.base_url = ""
+
+
+class _Client:
+    def __init__(self):
+        self.configuration = _Config()
+
+
+def test_ensure_reloads_when_redis_session_changes(monkeypatch):
     monkeypatch.setattr("app.session.settings.NEO_ENVIRONMENT", "prod")
-    monkeypatch.setattr("app.session.settings.NEO_CONSUMER_KEY", _TOKEN)
-    monkeypatch.setattr("app.session.settings.NEO_MOBILE_NUMBER", "9999999999")
-    monkeypatch.setattr("app.session.settings.NEO_UCC", _CLIENT)
-    monkeypatch.setattr("app.session.settings.NEO_MPIN", "1234")
-    monkeypatch.setattr("app.session.settings.NEO_TOTP", "111111")
+    docs = [
+        _redis_session("trade-1", "t1"),
+        _redis_session("trade-2", "t2", "sid2"),
+    ]
+    state = {"i": 0}
+    monkeypatch.setattr("app.session._load_kotak_redis", lambda: docs[state["i"]])
+    session = KotakSession(client_factory=lambda environment: _Client())
+    first = session.ensure()
+    again = session.ensure()
+    assert again is first
+    assert first.configuration.edit_token == "trade-1"
+    state["i"] = 1
+    second = session.ensure()
+    assert second is not first
+    assert second.configuration.edit_token == "trade-2"
+    assert second.configuration.edit_sid == "sid2"
+
+
+def test_refresh_keeps_a_newer_redis_session(monkeypatch):
+    monkeypatch.setattr("app.session.settings.NEO_ENVIRONMENT", "prod")
+    docs = [
+        _redis_session("trade-1", "t1"),
+        _redis_session("trade-2", "t2", "sid2"),
+    ]
+    state = {"i": 0}
+    cleared = []
+    monkeypatch.setattr("app.session._load_kotak_redis", lambda: docs[state["i"]])
+    monkeypatch.setattr("app.session._clear_trade_session", lambda: cleared.append(True))
+    session = KotakSession(client_factory=lambda environment: _Client())
+    session.login()
+    state["i"] = 1
+    session.refresh()
+    assert cleared == []
+    assert session.client.configuration.edit_token == "trade-2"
+
+
+def test_refresh_clears_the_rejected_session(monkeypatch):
+    monkeypatch.setattr("app.session.settings.NEO_ENVIRONMENT", "prod")
+    store = {"doc": _redis_session("trade-1", "t1")}
+
+    def load():
+        return dict(store["doc"])
+
+    def clear():
+        store["doc"].pop("trade_token", None)
+        store["doc"].pop("trade_sid", None)
+        store["doc"]["session_at"] = ""
+
+    monkeypatch.setattr("app.session._load_kotak_redis", load)
+    monkeypatch.setattr("app.session._clear_trade_session", clear)
+    session = KotakSession(client_factory=lambda environment: _Client())
+    session.login()
+    with pytest.raises(SessionError, match="not generated"):
+        session.refresh()
+    assert "trade_token" not in store["doc"]
+
+
+def test_saved_session_does_not_validate_mpin(monkeypatch):
+    monkeypatch.setattr("app.session.settings.NEO_ENVIRONMENT", "prod")
+    monkeypatch.setattr(
+        "app.session._load_kotak_redis",
+        lambda: {"access_token": _TOKEN, "client_id": _CLIENT, "trade_token": "trade", "trade_sid": "sid1"},
+    )
+
+    class Config:
+        edit_token = ""
+        edit_sid = ""
 
     class Client:
-        def totp_login(self, **kwargs):
-            return {"stat": "Ok"}
+        def __init__(self):
+            self.configuration = Config()
 
         def totp_validate(self, **kwargs):
-            return {"status_code": 403, "errMsg": "invalid session"}
+            raise AssertionError("totp_validate should not run")
 
     session = KotakSession(client_factory=lambda environment: Client())
-    with pytest.raises(SessionExpired):
-        session.login()
+    session.login()
+    assert session.authenticated is True
