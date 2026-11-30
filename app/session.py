@@ -49,6 +49,13 @@ def current_totp() -> str:
     return totp_code(secret)
 
 
+def _session_stamp(stored: dict) -> tuple[str, str]:
+    return (
+        str(stored.get("session_at") or "").strip(),
+        str(stored.get("trade_token") or "").strip(),
+    )
+
+
 def _load_kotak_redis() -> dict | None:
     """Login material saved by the dashboard. None when the key is missing."""
     try:
@@ -133,7 +140,14 @@ class KotakSession:
         self.authenticated = False
 
     def ensure(self) -> object:
-        if self.authenticated and self.client is not None:
+        stored = _load_kotak_redis() or {}
+        stamp = _session_stamp(stored)
+        if (
+            self.authenticated
+            and self.client is not None
+            and getattr(self, "_session_stamp", None) == stamp
+            and stamp[1]
+        ):
             return self.client
         return self.login()
 
@@ -162,18 +176,28 @@ class KotakSession:
             cfg.base_url = base
         self.client = client
         self.authenticated = True
+        self._session_stamp = _session_stamp(stored)
         logger.info("NEO_SESSION ready environment=%s", environment)
         return client
 
     def refresh(self) -> object:
+        """Drop the in-memory client and load Redis again.
+
+        A newer session_at or trade_token is kept. The stored session is removed
+        only when it is still the one this client just held.
+        """
         logger.info("NEO_SESSION refresh")
+        used = getattr(self, "_session_stamp", None)
         self.invalidate()
-        _clear_trade_session()
+        stored = _load_kotak_redis() or {}
+        if used is not None and _session_stamp(stored) == used:
+            _clear_trade_session()
         return self.login()
 
     def invalidate(self) -> None:
         self.authenticated = False
         self.client = None
+        self._session_stamp = None
 
 
 def _default_client_factory(environment: str):
