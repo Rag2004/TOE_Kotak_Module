@@ -121,7 +121,7 @@ def intent_consumer_loop(redis_client: redis_lib.Redis) -> None:
 
 
 def trading_enabled(redis_client) -> bool:
-    """Missing key means the desk has not halted. ``0`` blocks a new place."""
+    """Missing key means the desk has not halted. ``0`` blocks ENTRY place; EXIT still places."""
     try:
         raw = redis_client.get("desk:trading_enabled")
     except Exception:
@@ -130,6 +130,10 @@ def trading_enabled(redis_client) -> bool:
     if raw is None:
         return True
     return str(raw).strip() not in {"0", "false", "False"}
+
+
+def _is_exit_intent(intent_data: dict) -> bool:
+    return str(intent_data.get("order_class") or "").strip().upper() == "EXIT"
 
 
 def _halted_result(intent_data: dict) -> dict:
@@ -160,10 +164,16 @@ def _process_intent(redis_client: redis_lib.Redis, msg_id: str, intent_data: dic
 
     start_time = datetime.now(timezone.utc).timestamp()
     try:
-        if not trading_enabled(redis_client):
+        halted = not trading_enabled(redis_client)
+        if halted and not _is_exit_intent(intent_data):
             logger.warning("ACCOUNT DISABLED — not placing signal=%s", signal_id)
             result = _halted_result(intent_data)
         else:
+            if halted:
+                logger.info(
+                    "ACCOUNT DISABLED — allowing EXIT place signal=%s",
+                    signal_id,
+                )
             result = dispatch_order(intent_data)
         result["status"] = str(result.get("status", "")).upper()
     except Exception as exc:

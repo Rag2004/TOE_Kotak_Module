@@ -1,4 +1,6 @@
-from app.broker import to_neo_order
+from unittest.mock import MagicMock, patch
+
+from app.broker import KotakBroker, _margin_amounts, to_neo_order
 
 
 def test_option_buy_maps_to_neo_fields():
@@ -23,3 +25,37 @@ def test_option_buy_maps_to_neo_fields():
     assert payload["price"] == "12.50"
     assert payload["tag"] == "sig-1"
     assert payload["quantity"] == "20"
+
+
+def test_margin_amounts_prefer_order_margin_when_required_is_zero():
+    required, available = _margin_amounts(
+        {"data": {"reqdMrgn": "0", "ordMrgn": "15.50", "avlMrgn": "0", "avlCash": "38.19"}}
+    )
+    assert required == 15.5
+    assert available == 38.19
+
+
+def test_check_margin_uses_instrument_token_and_ltp_for_market():
+    client = MagicMock()
+    client.margin_required.return_value = {"data": {"ordMrgn": "10", "avlCash": "100"}}
+    session = MagicMock()
+    session.ensure.return_value = client
+    broker = KotakBroker(session)
+    with patch("app.config.settings.TOE_KOTAK_SKIP_MARGIN_CHECK", False):
+        result = broker.check_margin(
+            {
+                "side": "BUY",
+                "quantity": "20",
+                "order_type": "MARKET",
+                "segment": "BSE_FNO",
+                "ltp": "16.05",
+            },
+            "SENSEX26N0578800CE",
+            instrument_token="1134493",
+        )
+    kwargs = client.margin_required.call_args.kwargs
+    assert kwargs["instrument_token"] == "1134493"
+    assert "trading_symbol" not in kwargs
+    assert kwargs["price"] == "16.05"
+    assert result["sufficient"] is True
+    assert result["required"] == 10.0

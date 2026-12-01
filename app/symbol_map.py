@@ -11,6 +11,7 @@ from zoneinfo import ZoneInfo
 logger = logging.getLogger(__name__)
 
 IST = ZoneInfo("Asia/Kolkata")
+# Neo CSV lExpiryDate is seconds since 1980-01-01 UTC, not the Unix epoch.
 NSE_EPOCH = 315532800
 
 _MONTHS = {
@@ -55,7 +56,7 @@ _SCRIP_SYMBOLS = {
     "15": "SENSEX",
     "1": "SENSEX",
 }
-
+# RMS stores the index display name. The Neo master row is the short name.
 _UNDERLYING_ALIASES = {
     "NIFTY 50": "NIFTY",
     "NIFTY50": "NIFTY",
@@ -104,8 +105,11 @@ def parse_expiry(raw) -> date | None:
         ts /= 1000.0
     if ts < 1e9:  # not a unix timestamp
         return None
+    # Values below ~Nov 2023 are Neo's 1980-based clock. Read as Unix they land
+    # ten years early (2026-11-09 -> 2016-11-09). Real Unix instants are left as-is.
     if ts < 1_700_000_000:
         ts += NSE_EPOCH
+    # The stored instant is IST midnight. UTC would move that to the previous date.
     return datetime.fromtimestamp(ts, tz=timezone.utc).astimezone(IST).date()
 
 

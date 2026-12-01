@@ -3,6 +3,7 @@ from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
 from app.symbol_map import (
+    NSE_EPOCH,
     SymbolNotFound,
     _unwrap_search_rows,
     neo_segment,
@@ -55,6 +56,8 @@ def test_parse_expiry_formats():
     assert parse_expiry("1793903399") == date(2026, 11, 5)
     ist_midnight = str(int(datetime(2026, 11, 9, 0, 0, tzinfo=IST).timestamp()))
     assert parse_expiry(ist_midnight) == date(2026, 11, 9)
+    nse_epoch = str(int(ist_midnight) - NSE_EPOCH)
+    assert parse_expiry(nse_epoch) == date(2026, 11, 9)
 
 
 def test_normalize_semicolon_strike_header():
@@ -125,6 +128,21 @@ def test_symbol_miss():
         except SymbolNotFound:
             return
     raise AssertionError("expected SymbolNotFound")
+
+
+def test_resolve_nifty_50_display_name():
+    symbol_map.load_rows([NIFTY_CE_ROW])
+    with patch.object(symbol_map, "_search_neo", return_value=None):
+        symbol = symbol_map.resolve(
+            {
+                "segment": "nse_fo",
+                "underlying": "NIFTY 50",
+                "expiry": "2026-11-09",
+                "strike": "25300",
+                "option_type": "CE",
+            }
+        )
+    assert symbol == "NIFTY09NOV2525300CE"
 
 
 def test_resolve_nifty_nse_fo_ist_expiry():
